@@ -147,25 +147,22 @@ func TestShutdownRemovesForwardedSocket(t *testing.T) {
 	require.NoError(t, assertNoStagingDirectories(dir))
 }
 
-func TestBindWithoutPermissionsKeepsDefaultMode(t *testing.T) {
+// TestBindWithoutPermissionsIsWorldConnectable verifies that a forward with
+// no requested ownership is connectable by any guest user (containers in a
+// user namespace connect as a UID that is "other" to the VM's init
+// namespace), rather than getting the private 0600 mode of an owned socket.
+func TestBindWithoutPermissionsIsWorldConnectable(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "agent.sock")
-	// The legacy behavior is net.Listen's mode (subject to the process umask),
-	// not the private 0600 mode requested by an owned socket.
-	baseline, err := net.Listen("unix", filepath.Join(dir, "baseline.sock"))
-	require.NoError(t, err)
-	baselineInfo, err := os.Stat(filepath.Join(dir, "baseline.sock"))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, baseline.Close()) })
 	s := NewService(nil)
 	t.Cleanup(func() { require.NoError(t, s.Shutdown(t.Context())) })
-	_, err = s.Bind(t.Context(), &socketforward.BindRequest{Sockets: []*socketforward.Socket{{
+	_, err := s.Bind(t.Context(), &socketforward.BindRequest{Sockets: []*socketforward.Socket{{
 		ForwardID: "test", SocketPath: path,
 	}}})
 	require.NoError(t, err)
 	info, err := os.Stat(path)
 	require.NoError(t, err)
-	require.Equal(t, baselineInfo.Mode().Perm(), info.Mode().Perm())
+	require.Equal(t, os.FileMode(0o777), info.Mode().Perm())
 }
 
 func TestBindRejectsDuplicateWithoutUnlinkingLiveListener(t *testing.T) {

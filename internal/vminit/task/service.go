@@ -81,6 +81,7 @@ func NewTaskService(ctx context.Context, bundle string, publisher events.Publish
 	go ep.Run(ctx)
 	s := &service{
 		context:              ctx,
+		bundleRoot:           bundle,
 		events:               make(chan interface{}, 128),
 		ec:                   reaper.Default.Subscribe(),
 		ep:                   ep,
@@ -130,6 +131,10 @@ func NewTaskService(ctx context.Context, bundle string, publisher events.Publish
 // service is the shim implementation of a remote shim over GRPC
 type service struct {
 	mu sync.Mutex
+
+	// bundleRoot is the directory the bundle service creates container
+	// bundles in. See validBundle.
+	bundleRoot string
 
 	context  context.Context
 	events   chan interface{}
@@ -250,6 +255,20 @@ func (s *service) preStart(c *runc.Container) (handleStarted func(*runc.Containe
 	return handleStarted, cleanup
 }
 
+// validBundle reports whether bundle is a directory directly under root, as
+// created by the bundle service. The bundle directory is removed recursively
+// when the container is deleted, so a path that is anything else (relative,
+// containing "..", the root itself, or outside it) is rejected up front
+// rather than trusted. An empty root disables the check.
+func validBundle(root, bundle string) bool {
+	if root == "" {
+		return true
+	}
+	return filepath.IsAbs(bundle) &&
+		filepath.Clean(bundle) == bundle &&
+		filepath.Dir(bundle) == filepath.Clean(root)
+}
+
 // Create a new initial process and container with the underlying OCI runtime
 func (s *service) Create(ctx context.Context, r *taskAPI.CreateTaskRequest) (_ *taskAPI.CreateTaskResponse, err error) {
 	s.mu.Lock()
@@ -258,6 +277,10 @@ func (s *service) Create(ctx context.Context, r *taskAPI.CreateTaskRequest) (_ *
 	ctx = log.WithLogger(ctx, log.G(ctx).WithField("container_id", r.ID))
 
 	log.G(ctx).WithField("bundle", r.Bundle).Info("Create task")
+
+	if !validBundle(s.bundleRoot, r.Bundle) {
+		return nil, errgrpc.ToGRPCf(errdefs.ErrInvalidArgument, "bundle %q is not a container bundle under %q", r.Bundle, s.bundleRoot)
+	}
 
 	s.lifecycleMu.Lock()
 	handleStarted, cleanup := s.preStart(nil)

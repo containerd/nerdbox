@@ -162,7 +162,7 @@ func TestBindWithoutPermissionsIsWorldConnectable(t *testing.T) {
 	require.NoError(t, err)
 	info, err := os.Stat(path)
 	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0o777), info.Mode().Perm())
+	require.Equal(t, os.FileMode(0o666), info.Mode().Perm())
 }
 
 func TestBindRejectsDuplicateWithoutUnlinkingLiveListener(t *testing.T) {

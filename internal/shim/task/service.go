@@ -129,6 +129,7 @@ func NewTaskService(ctx context.Context, svc *sandbox.SandboxService, publisher 
 		svc:              svc,
 		events:           make(chan any, 128),
 		containers:       make(map[string]*container),
+		socketForwards:   newSocketForwardHub(svc),
 		debug:            debug,
 		initiateShutdown: sd.Shutdown,
 		shutdownDone:     sd.Done(),
@@ -162,7 +163,8 @@ type container struct {
 	// never issue CloseIO.
 	stdinEOF func() error
 
-	// forwarder is the UNIX socket forwarder for this specific container.
+	// forwarder is this container's registration with the service's
+	// socketForwardHub; nil when the container has no UDS forwards.
 	forwarder *socketForwarder
 
 	execShutdowns map[string]func(context.Context) error
@@ -219,6 +221,10 @@ type service struct {
 
 	containers map[string]*container
 
+	// socketForwards dispatches forwarded UNIX socket connections from the
+	// VM to the container that owns each forward.
+	socketForwards *socketForwardHub
+
 	// eventStreamOnce ensures the VM event stream is started exactly once,
 	// regardless of how many containers are created in a sandboxed VM.
 	eventStreamOnce sync.Once
@@ -247,6 +253,7 @@ func (s *service) shutdown(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("container %q shutdown: %w", id, err))
 		}
 	}
+	s.socketForwards.shutdown()
 
 	// When using the containerd sandbox API (svc != nil and sandboxed), the
 	// SandboxService owns VM lifetime. ShutdownSandbox will be called by the
@@ -561,7 +568,7 @@ func (s *service) createSandboxedContainer(ctx context.Context, r *taskAPI.Creat
 		return nil, errgrpc.ToGRPC(err)
 	}
 
-	fwder, err := startSocketForwarding(context.Background(), s.sb, r.ID, sfpr.entries)
+	fwder, err := s.socketForwards.start(sfpr.entries)
 	if err != nil {
 		log.G(ctx).WithError(err).Error("failed to start socket forwarding")
 		c.shutdown(ctx)       //nolint:errcheck
@@ -791,7 +798,7 @@ func (s *service) createLegacyContainer(ctx context.Context, r *taskAPI.CreateTa
 
 	// Start the Accept stream after the container has been created so the
 	// host can relay forwarded connections from the VM.
-	fwder, err := startSocketForwarding(context.Background(), s.sb, r.ID, sfpr.entries)
+	fwder, err := s.socketForwards.start(sfpr.entries)
 	if err != nil {
 		log.G(ctx).WithError(err).Error("failed to start socket forwarding")
 		if err := c.shutdown(ctx); err != nil {

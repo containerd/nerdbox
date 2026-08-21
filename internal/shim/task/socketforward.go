@@ -28,6 +28,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/containerd/containerd/api/types"
 	"github.com/containerd/continuity/fs"
@@ -264,63 +265,112 @@ func bindSockets(ctx context.Context, sb sandbox.Sandbox, entries []socketForwar
 	return nil
 }
 
-// socketForwarder manages active UDS socket forwarding for a single container.
-// It is started after the container is created and runs for the container
-// lifetime.
-type socketForwarder struct {
-	sb          sandbox.Sandbox
-	containerID string
-	// entries maps a forward identifier to its entry.
-	entries map[string]socketForwardEntry
-	// closeCh is closed when the socket forwarder is shutting down.
-	closeCh chan struct{}
+// socketForwardHub runs socket forwarding for every container in one VM.
+//
+// The guest delivers connection notifications for all of the VM's forwards
+// over whichever Accept stream is reading, so the host must only ever have
+// one: with a stream per container, a notification for one container's
+// forward could reach a sibling's stream, which does not know the forward
+// and drops the connection. The hub owns that single stream and dispatches
+// each notification to the container that registered the forward.
+type socketForwardHub struct {
+	sb sandbox.Sandbox
+
+	mu sync.Mutex
+	// forwards maps a forward identifier to the container forwarder that
+	// owns it.
+	forwards map[string]*socketForwarder
+	// accept is the running Accept stream, nil when there is none.
+	accept *socketForwardAccept
 }
 
-// startSocketForwarding creates a socketForwarder and starts the Accept loop
-// for forwarded connection notifications from the VM.
-func startSocketForwarding(ctx context.Context, sb sandbox.Sandbox, containerID string, entries []socketForwardEntry) (*socketForwarder, error) {
+// socketForwardAccept identifies one run of the Accept stream.
+type socketForwardAccept struct {
+	cancel context.CancelFunc
+}
+
+func newSocketForwardHub(sb sandbox.Sandbox) *socketForwardHub {
+	return &socketForwardHub{
+		sb:       sb,
+		forwards: make(map[string]*socketForwarder),
+	}
+}
+
+// socketForwarder is one container's registration with the hub. It is
+// created after the container is created and shut down with it.
+type socketForwarder struct {
+	hub *socketForwardHub
+	// entries maps a forward identifier to its entry.
+	entries map[string]socketForwardEntry
+	// closeCh is closed when the container's forwards are shutting down;
+	// it tears down the container's in-flight relays.
+	closeCh   chan struct{}
+	closeOnce sync.Once
+}
+
+// start registers a container's forwards and makes sure the VM's Accept
+// stream is running. It returns nil when the container has no forwards.
+func (h *socketForwardHub) start(entries []socketForwardEntry) (*socketForwarder, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+
 	fwd := &socketForwarder{
-		sb:          sb,
-		containerID: containerID,
-		entries:     make(map[string]socketForwardEntry, len(entries)),
-		closeCh:     make(chan struct{}),
+		hub:     h,
+		entries: make(map[string]socketForwardEntry, len(entries)),
+		closeCh: make(chan struct{}),
 	}
-
-	vmc, err := sb.Client()
-	if err != nil {
-		return nil, fmt.Errorf("getting ttrpc client for socket forwarding: %w", err)
-	}
-	sfClient := socketforward.NewTTRPCSocketForwardClient(vmc)
-
 	for _, e := range entries {
 		fwd.entries[e.id] = e
 	}
 
-	go fwd.acceptLoop(ctx, sb, sfClient)
+	h.mu.Lock()
+	defer h.mu.Unlock()
 
+	// The stream is started on the first forward and kept for the VM's
+	// lifetime rather than stopped when the last forward goes away: a
+	// second stream opened while the guest is still winding down the
+	// first would reintroduce the misdelivery this type exists to avoid.
+	if h.accept == nil {
+		vmc, err := h.sb.Client()
+		if err != nil {
+			return nil, fmt.Errorf("getting ttrpc client for socket forwarding: %w", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		stream, err := socketforward.NewTTRPCSocketForwardClient(vmc).Accept(ctx)
+		if err != nil {
+			cancel()
+			return nil, fmt.Errorf("socketforward: Accept RPC: %w", err)
+		}
+		h.accept = &socketForwardAccept{cancel: cancel}
+		go h.acceptLoop(ctx, h.accept, stream)
+	}
+
+	for id := range fwd.entries {
+		h.forwards[id] = fwd
+	}
 	return fwd, nil
 }
 
-// acceptLoop connects to the Accept stream and dispatches forwarded
-// connection notifications from the VM.
-func (fwd *socketForwarder) acceptLoop(ctx context.Context, sb sandbox.Sandbox, sfClient socketforward.TTRPCSocketForwardClient) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	stream, err := sfClient.Accept(ctx)
-	if err != nil {
-		log.G(ctx).WithError(err).Error("socketforward: Accept RPC failed")
-		return
-	}
+// acceptLoop reads forwarded connection notifications from the VM and
+// answers each with the result of setting up its relay.
+func (h *socketForwardHub) acceptLoop(ctx context.Context, accept *socketForwardAccept, stream socketforward.TTRPCSocketForward_AcceptClient) {
+	defer func() {
+		accept.cancel()
+		// Let a later registration start a fresh stream if this one
+		// ended on its own.
+		h.mu.Lock()
+		if h.accept == accept {
+			h.accept = nil
+		}
+		h.mu.Unlock()
+	}()
 
 	results := make(chan *socketforward.ConnectResult, 64)
 	go func() {
 		for {
 			select {
-			case r, ok := <-results:
-				if !ok {
-					return
-				}
+			case r := <-results:
 				if err := stream.Send(r); err != nil {
 					log.G(ctx).WithError(err).Error("socketforward: sending ConnectResult")
 				}
@@ -330,31 +380,40 @@ func (fwd *socketForwarder) acceptLoop(ctx context.Context, sb sandbox.Sandbox, 
 		}
 	}()
 
-	go func() {
-		for {
-			req, err := stream.Recv()
-			if err != nil {
-				if !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
-					log.G(ctx).WithError(err).Error("socketforward: Accept stream error")
-				}
-				return
+	for {
+		req, err := stream.Recv()
+		if err != nil {
+			if !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+				log.G(ctx).WithError(err).Error("socketforward: Accept stream error")
 			}
-			select {
-			case results <- fwd.handleConnection(ctx, sb, req):
-			case <-fwd.closeCh:
-				return
-			}
-
+			return
 		}
-	}()
-
-	<-fwd.closeCh
+		// Handled off the receive loop so that one container's slow or
+		// failing host socket does not hold up its siblings' connections.
+		go func() {
+			select {
+			case results <- h.handleConnection(ctx, req):
+			case <-ctx.Done():
+			}
+		}()
+	}
 }
 
-func (fwd *socketForwarder) handleConnection(ctx context.Context, sb sandbox.Sandbox, req *socketforward.ConnectRequest) *socketforward.ConnectResult {
+// lookup returns the forwarder owning forwardID and its entry.
+func (h *socketForwardHub) lookup(forwardID string) (*socketForwarder, socketForwardEntry, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	fwd, ok := h.forwards[forwardID]
+	if !ok {
+		return nil, socketForwardEntry{}, false
+	}
+	return fwd, fwd.entries[forwardID], true
+}
+
+func (h *socketForwardHub) handleConnection(ctx context.Context, req *socketforward.ConnectRequest) *socketforward.ConnectResult {
 	// Resolve the host path from local state. The VM only supplies the
 	// forward identifier; the host never trusts a path from the VM.
-	entry, ok := fwd.entries[req.ForwardID]
+	fwd, entry, ok := h.lookup(req.ForwardID)
 	if !ok {
 		log.G(ctx).WithField("forward_id", req.ForwardID).Error("socketforward: unknown forward ID from VM")
 		return &socketforward.ConnectResult{
@@ -381,16 +440,29 @@ func (fwd *socketForwarder) handleConnection(ctx context.Context, sb sandbox.San
 
 	// Open a vsock stream so the VM side can associate it with the pending
 	// connection and start relaying.
-	vsockConn, err := sb.StartStream(ctx, req.StreamID)
+	vsockConn, err := h.sb.StartStream(ctx, req.StreamID)
 	if err != nil {
 		log.G(ctx).WithError(err).WithField("stream_id", req.StreamID).Error("socketforward: failed to open vsock stream")
 		hostConn.Close()
 		return &socketforward.ConnectResult{StreamID: req.StreamID, Error: err.Error()}
 	}
 
+	// The relay is tied to the owning container: if it is already shutting
+	// down, closeCh is closed and the relay ends immediately.
 	go relay(hostConn, vsockConn, fwd.closeCh)
 
 	return &socketforward.ConnectResult{StreamID: req.StreamID}
+}
+
+// shutdown stops the VM's Accept stream. Container forwarders are shut down
+// separately, by their containers.
+func (h *socketForwardHub) shutdown() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.accept != nil {
+		h.accept.cancel()
+		h.accept = nil
+	}
 }
 
 // relay copies data bidirectionally between two connections until one side
@@ -423,15 +495,22 @@ func relay(a, b io.ReadWriteCloser, closeCh <-chan struct{}) {
 	<-watcherDone
 }
 
+// shutdown unregisters the container's forwards, so new connections to them
+// are refused, and closes its in-flight relays.
 func (fwd *socketForwarder) shutdown() error {
 	if fwd == nil {
 		return nil
 	}
-	select {
-	case <-fwd.closeCh:
-		// already closed
-	default:
-		close(fwd.closeCh)
+	fwd.hub.mu.Lock()
+	for id := range fwd.entries {
+		// Only drop registrations that are still this forwarder's: a
+		// container re-created under the same ID has the same forward
+		// identifiers and may already have replaced them.
+		if fwd.hub.forwards[id] == fwd {
+			delete(fwd.hub.forwards, id)
+		}
 	}
+	fwd.hub.mu.Unlock()
+	fwd.closeOnce.Do(func() { close(fwd.closeCh) })
 	return nil
 }

@@ -67,6 +67,13 @@ type Service struct {
 
 	// notify delivers ConnectRequest messages to the Accept stream so the
 	// host shim can set up the vsock relay for each new connection.
+	//
+	// This channel, like the rest of Service, is process-wide (one per
+	// VM) and carries requests for every container's forwards. Whichever
+	// Accept stream is reading receives them, so the host must run a
+	// single Accept stream per VM and dispatch by forward ID itself (see
+	// socketForwardHub in internal/shim/task/socketforward.go). Concurrent
+	// Accept streams would race for requests and misdeliver them.
 	notify chan *socketforward.ConnectRequest
 }
 

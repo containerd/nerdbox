@@ -347,7 +347,9 @@ func (s *SandboxService) StopSandbox(ctx context.Context, req *sandboxAPI.StopSa
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.state == stateNew || s.state == stateCreated {
+	// stateCreated is stopped too: CreateSandbox has already pinned the
+	// network sandbox, which stopLocked releases.
+	if s.state == stateNew {
 		return &sandboxAPI.StopSandboxResponse{}, nil
 	}
 

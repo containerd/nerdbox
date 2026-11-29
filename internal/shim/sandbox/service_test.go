@@ -29,14 +29,21 @@ import (
 
 // fakeSandbox is a minimal Sandbox for exercising SandboxService's own
 // lifecycle state machine independent of any real VM. The zero value never
-// fails; set stopErr to make Stop fail, for testing error propagation out
-// of StopSandbox/ShutdownSandbox.
+// fails; set startErr or stopErr to make Start or Stop fail.
 type fakeSandbox struct {
-	stopErr error
+	startErr error
+	stopErr  error
+	// stops, when non-nil, counts Stop calls.
+	stops *int
 }
 
-func (fakeSandbox) Start(context.Context, ...Opt) error                   { return nil }
-func (f fakeSandbox) Stop(context.Context) error                          { return f.stopErr }
+func (f fakeSandbox) Start(context.Context, ...Opt) error { return f.startErr }
+func (f fakeSandbox) Stop(context.Context) error {
+	if f.stops != nil {
+		*f.stops++
+	}
+	return f.stopErr
+}
 func (fakeSandbox) Client() (*ttrpc.Client, error)                        { return nil, nil }
 func (fakeSandbox) StartStream(context.Context, string) (net.Conn, error) { return nil, nil }
 func (fakeSandbox) ReservedDisks() int                                    { return 0 }
@@ -103,5 +110,59 @@ func TestShutdownSandboxPropagatesStopError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), wantErr.Error()) {
 		t.Fatalf("ShutdownSandbox error = %v, want it to mention %q", err, wantErr)
+	}
+}
+
+// closeCountingNetworkSandbox records how many times it was closed.
+type closeCountingNetworkSandbox struct {
+	closed int
+}
+
+func (*closeCountingNetworkSandbox) Path() string { return "/fake/netns" }
+func (n *closeCountingNetworkSandbox) Close() error {
+	n.closed++
+	return nil
+}
+
+// TestShutdownSandboxReleasesResourcesWhenNeverStarted verifies that a
+// sandbox whose StartSandbox failed still has the resources CreateSandbox
+// allocated released by ShutdownSandbox, without stopping a VM that never
+// ran.
+func TestShutdownSandboxReleasesResourcesWhenNeverStarted(t *testing.T) {
+	ctx := context.Background()
+	stops := 0
+	s := newTestSandboxService(t, fakeSandbox{startErr: errors.New("vm start failed"), stops: &stops})
+	ns := &closeCountingNetworkSandbox{}
+	s.networkSandbox = ns
+
+	if _, err := s.StartSandbox(ctx, &sandboxAPI.StartSandboxRequest{SandboxID: s.sandboxID}); err == nil {
+		t.Fatal("StartSandbox: got nil error, want the VM start failure")
+	}
+	if _, err := s.ShutdownSandbox(ctx, &sandboxAPI.ShutdownSandboxRequest{SandboxID: s.sandboxID}); err != nil {
+		t.Fatalf("ShutdownSandbox: %v", err)
+	}
+
+	if ns.closed != 1 {
+		t.Fatalf("network sandbox closed %d times, want 1", ns.closed)
+	}
+	if stops != 0 {
+		t.Fatalf("Sandbox.Stop called %d times for a VM that never started, want 0", stops)
+	}
+	select {
+	case <-s.exitCh:
+	default:
+		t.Fatal("exitCh not closed: WaitSandbox would block forever on a sandbox that was shut down")
+	}
+
+	// The released sandbox must not be startable, and a repeated shutdown
+	// must stay a no-op.
+	if _, err := s.StartSandbox(ctx, &sandboxAPI.StartSandboxRequest{SandboxID: s.sandboxID}); err == nil {
+		t.Fatal("StartSandbox after ShutdownSandbox: got nil error, want one")
+	}
+	if _, err := s.ShutdownSandbox(ctx, &sandboxAPI.ShutdownSandboxRequest{SandboxID: s.sandboxID}); err != nil {
+		t.Fatalf("second ShutdownSandbox: %v", err)
+	}
+	if ns.closed != 1 {
+		t.Fatalf("network sandbox closed %d times after second shutdown, want 1", ns.closed)
 	}
 }

@@ -18,6 +18,7 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -36,8 +37,33 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+// sandboxState is the sandbox's position in its lifecycle. It is the only
+// lifecycle state SandboxService keeps, and it only ever moves forward:
+//
+//	stateNew → stateCreated → stateReady → stateStopped
+//
+// A sandbox that is never started goes from stateCreated straight to
+// stateStopped.
+type sandboxState int
+
 const (
-	// sandboxStateReady is returned by SandboxStatus once StartSandbox has
+	// stateNew is the state before CreateSandbox: nothing is allocated.
+	stateNew sandboxState = iota
+	// stateCreated is the state after CreateSandbox: the host-side
+	// resources (shared filesystem, network sandbox pin) exist, but the VM
+	// has not been started.
+	stateCreated
+	// stateReady is the state after StartSandbox: the VM is running.
+	stateReady
+	// stateStopped is the final state: the VM is not running and will not
+	// be started again. Host-side cleanup has been attempted; anything it
+	// could not release is retried by every later stop, which SharedFS
+	// makes possible by remembering the mounts it failed to unmount.
+	stateStopped
+)
+
+const (
+	// sandboxStatusReady is returned by SandboxStatus once StartSandbox has
 	// completed successfully. This must be exactly "SANDBOX_READY" — not a
 	// human-readable state name — because containerd's CRI layer
 	// (internal/cri/server/sandbox_status.go, toCRISandboxStatus) looks this
@@ -48,13 +74,21 @@ const (
 	// SANDBOX_NOTREADY, so a real CRI client would see every sandbox as
 	// permanently not-ready even while StartSandbox has succeeded and
 	// containers are running in it.
-	sandboxStateReady = "SANDBOX_READY"
-	// sandboxStateStopped is returned after StopSandbox and before
-	// StartSandbox has completed. The CRI v1 PodSandboxState enum has only
-	// two values (ready / not ready) — there is no separate "stopped" vs
-	// "never started" state — so both map to the same string here.
-	sandboxStateStopped = "SANDBOX_NOTREADY"
+	sandboxStatusReady = "SANDBOX_READY"
+	// sandboxStatusNotReady is returned in every other state. The CRI v1
+	// PodSandboxState enum has only two values (ready / not ready) — there
+	// is no separate "stopped" vs "never started" state — so both map to
+	// the same string here.
+	sandboxStatusNotReady = "SANDBOX_NOTREADY"
 )
+
+// status returns the state as SandboxStatus reports it.
+func (st sandboxState) status() string {
+	if st == stateReady {
+		return sandboxStatusReady
+	}
+	return sandboxStatusNotReady
+}
 
 // StartOptionsFunc is a callback that the task service registers with the
 // SandboxService to provide VM start options (networking, resources, init
@@ -97,7 +131,7 @@ type SandboxService struct {
 	stateDir   string
 	pid        uint32
 	createdAt  time.Time
-	state      string // "" | sandboxStateReady | sandboxStateStopped
+	state      sandboxState
 	exitCh     chan struct{}
 	exitOnce   sync.Once
 
@@ -146,7 +180,7 @@ func (s *SandboxService) FS() *SharedFS {
 func (s *SandboxService) IsSandboxed() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.sandboxID != ""
+	return s.state != stateNew
 }
 
 // CreateSandbox is called by containerd right after the shim starts. It
@@ -159,7 +193,7 @@ func (s *SandboxService) CreateSandbox(ctx context.Context, req *sandboxAPI.Crea
 
 	log.G(ctx).WithField("sandboxID", req.SandboxID).Info("CreateSandbox")
 
-	if s.sandboxID != "" {
+	if s.state != stateNew {
 		return nil, errgrpc.ToGRPC(fmt.Errorf("sandbox already created: %w", errdefs.ErrAlreadyExists))
 	}
 
@@ -209,7 +243,7 @@ func (s *SandboxService) CreateSandbox(ctx context.Context, req *sandboxAPI.Crea
 	s.sharedFS = sharedFS
 	s.networkSandbox = ns
 	s.options = req.Options
-	s.state = ""
+	s.state = stateCreated
 
 	return &sandboxAPI.CreateSandboxResponse{}, nil
 }
@@ -250,18 +284,17 @@ func (s *SandboxService) StartSandbox(ctx context.Context, req *sandboxAPI.Start
 
 	log.G(ctx).WithField("sandboxID", req.SandboxID).Info("StartSandbox")
 
-	if s.sandboxID == "" {
+	switch s.state {
+	case stateNew:
 		return nil, errgrpc.ToGRPC(fmt.Errorf("sandbox not created: %w", errdefs.ErrFailedPrecondition))
-	}
-	if s.state == sandboxStateReady {
+	case stateReady:
 		return nil, errgrpc.ToGRPC(fmt.Errorf("sandbox already started: %w", errdefs.ErrAlreadyExists))
-	}
-	// A stopped sandbox cannot be restarted: StopSandbox has already
-	// released s.networkSandbox (set to nil below) and closed s.exitCh,
-	// neither of which this function knows how to recreate. Restarting a
-	// stopped sandbox is not part of the shim-v2 sandbox lifecycle
-	// contract anyway — once stopped, a sandbox is torn down, not reused.
-	if s.state == sandboxStateStopped {
+	case stateStopped:
+		// A stopped sandbox cannot be restarted: stopping it released
+		// s.networkSandbox and closed s.exitCh, neither of which this
+		// function knows how to recreate. Restarting a stopped sandbox is
+		// not part of the shim-v2 sandbox lifecycle contract anyway — once
+		// stopped, a sandbox is torn down, not reused.
 		return nil, errgrpc.ToGRPC(fmt.Errorf("sandbox already stopped: %w", errdefs.ErrFailedPrecondition))
 	}
 
@@ -288,7 +321,7 @@ func (s *SandboxService) StartSandbox(ctx context.Context, req *sandboxAPI.Start
 
 	s.createdAt = time.Now()
 	s.pid = uint32(os.Getpid())
-	s.state = sandboxStateReady
+	s.state = stateReady
 
 	return &sandboxAPI.StartSandboxResponse{
 		Pid:       s.pid,
@@ -314,18 +347,56 @@ func (s *SandboxService) StopSandbox(ctx context.Context, req *sandboxAPI.StopSa
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.state != sandboxStateReady {
+	if s.state == stateNew || s.state == stateCreated {
 		return &sandboxAPI.StopSandboxResponse{}, nil
 	}
 
-	if s.sharedFS != nil {
-		if err := s.sharedFS.UnshareAll(ctx); err != nil {
-			log.G(ctx).WithError(err).Warn("failed to unshare all containers on stop")
+	if err := s.stopLocked(ctx); err != nil {
+		return nil, errgrpc.ToGRPC(err)
+	}
+
+	return &sandboxAPI.StopSandboxResponse{}, nil
+}
+
+// stopLocked stops the VM if it is running, moves the sandbox to
+// stateStopped and releases its host-side resources. s.mu must be held.
+//
+// It is safe to call again after a failure:
+//
+//   - If stopping the VM fails, nothing else is torn down and the sandbox
+//     stays in stateReady, so a later call retries the VM stop.
+//   - If the VM stops but unmounting a container's host-side mounts fails,
+//     the sandbox is stopped (the VM really is gone, so waiters are
+//     released) but the error is returned. A later call unmounts again:
+//     SharedFS still remembers the mounts that failed, and has nothing to
+//     do for the ones that succeeded.
+func (s *SandboxService) stopLocked(ctx context.Context) error {
+	if s.state == stateReady {
+		// Unmount before the VM stops so the guest is not left looking at
+		// a virtiofs tree whose backing mounts vanish underneath it. A
+		// failure here is not fatal: it is retried below once the VM is
+		// down and nothing in the guest can be holding the mounts busy.
+		if s.sharedFS != nil {
+			if err := s.sharedFS.UnshareAll(ctx); err != nil {
+				log.G(ctx).WithError(err).Warn("failed to unshare all containers before VM stop, will retry after")
+			}
+		}
+
+		if err := s.sb.Stop(ctx); err != nil {
+			return fmt.Errorf("stop VM: %w", err)
 		}
 	}
 
-	if err := s.sb.Stop(ctx); err != nil {
-		return nil, errgrpc.ToGRPC(fmt.Errorf("stop VM: %w", err))
+	s.state = stateStopped
+	s.exitOnce.Do(func() { close(s.exitCh) })
+
+	// With the VM down, unmount whatever is still shared. This is a no-op
+	// when the attempt above (or an earlier call) already succeeded.
+	var errs []error
+	if s.sharedFS != nil {
+		if err := s.sharedFS.UnshareAll(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("unshare containers: %w", err))
+		}
 	}
 
 	// Release the network sandbox pin after the VM stops so that CNI can
@@ -337,10 +408,7 @@ func (s *SandboxService) StopSandbox(ctx context.Context, req *sandboxAPI.StopSa
 		s.networkSandbox = nil
 	}
 
-	s.state = sandboxStateStopped
-	s.exitOnce.Do(func() { close(s.exitCh) })
-
-	return &sandboxAPI.StopSandboxResponse{}, nil
+	return errors.Join(errs...)
 }
 
 // WaitSandbox blocks until the sandbox has exited.
@@ -364,13 +432,7 @@ func (s *SandboxService) SandboxStatus(_ context.Context, req *sandboxAPI.Sandbo
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	state := s.state
-	if state == "" {
-		// Created but not yet started: also not-ready, per the same
-		// SANDBOX_READY/SANDBOX_NOTREADY contract documented on
-		// sandboxStateReady above.
-		state = sandboxStateStopped
-	}
+	state := s.state.status()
 
 	// Populate the info map with observable sandbox metadata so that
 	// callers (CRI, tests) can inspect sandbox state without additional
@@ -402,13 +464,9 @@ func (s *SandboxService) PingSandbox(_ context.Context, _ *sandboxAPI.PingReques
 //
 // Propagates a StopSandbox failure rather than reporting success
 // unconditionally: a caller that only sees success has no reason to retry,
-// so a failed VM shutdown, network sandbox release, or mount cleanup would
-// otherwise go unnoticed and unretried, potentially leaking all three. A
-// retry is safe: StopSandbox's own state check makes a second call a no-op
-// once it has actually succeeded, and re-running it after a failure re-runs
-// only the steps that did not complete (SharedFS.UnshareAll is safe to call
-// again — see Unshare's own idempotency — and the underlying VM's Shutdown
-// guards against being torn down twice).
+// so a failed VM shutdown or mount cleanup would otherwise go unnoticed and
+// unretried. A retry is safe: see stopLocked for which steps a repeated call
+// re-runs.
 func (s *SandboxService) ShutdownSandbox(ctx context.Context, req *sandboxAPI.ShutdownSandboxRequest) (*sandboxAPI.ShutdownSandboxResponse, error) {
 	log.G(ctx).WithField("sandboxID", req.SandboxID).Info("ShutdownSandbox")
 

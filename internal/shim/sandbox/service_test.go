@@ -57,7 +57,7 @@ func newTestSandboxService(t *testing.T, sb Sandbox) *SandboxService {
 	s.stateDir = t.TempDir()
 	s.sharedFS = sharedFS
 	s.networkSandbox = NoNetworkSandbox{}
-	s.state = ""
+	s.state = stateCreated
 	return s
 }
 

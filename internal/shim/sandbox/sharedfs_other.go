@@ -56,8 +56,12 @@ func (s *SharedFS) unshare(context.Context, string) error {
 	return errSharedFSUnsupported
 }
 
+// unshareAll succeeds rather than returning errSharedFSUnsupported: nothing
+// can have been shared on this platform, so there is nothing to clean up,
+// and SandboxService treats a cleanup failure as something to report and
+// retry.
 func (s *SharedFS) unshareAll(context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return errSharedFSUnsupported
+	return nil
 }

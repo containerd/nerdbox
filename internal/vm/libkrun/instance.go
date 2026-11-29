@@ -153,6 +153,10 @@ func (*vmManager) NewInstance(ctx context.Context, state string) (vm.Instance, e
 	// disks are added later via AddDisk, which appends to the device
 	// list, so they receive /dev/vdb, /dev/vdc, … in order of addition.
 	if err := vmc.AddDisk2("vmrootfs", rootfsPath, 0, true); err != nil {
+		// Free the context before unloading the library it belongs to.
+		if ferr := vmc.Shutdown(); ferr != nil {
+			log.G(ctx).WithError(ferr).Warn("krun_free_ctx failed after rootfs disk error")
+		}
 		_ = dlClose(handler)
 		return nil, fmt.Errorf("failed to add VM rootfs disk %q: %w", rootfsPath, err)
 	}

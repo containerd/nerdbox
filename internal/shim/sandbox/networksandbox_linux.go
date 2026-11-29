@@ -20,7 +20,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/containerd/log"
+	"github.com/containerd/errdefs"
 	"golang.org/x/sys/unix"
 )
 
@@ -60,22 +60,20 @@ func linuxOpenNetworkSandbox(path string) (NetworkSandbox, error) {
 
 	// Verify path is actually backed by nsfs (the filesystem that exposes
 	// kernel namespace files under /proc/*/ns/), so that a bind-mounted
-	// netns is confirmed to be a real network namespace, not some other
-	// file that happens to sit at the given path.
+	// netns is confirmed to be a real namespace, not some other file that
+	// happens to sit at the given path.
 	//
-	// A plain regular file (not nsfs) is deliberately still accepted
-	// rather than rejected: shimtest's non-root test suite pins a plain
-	// file in place of a real netns specifically to avoid requiring
-	// CAP_SYS_ADMIN or kernel bind-mount support, matching the identical
-	// tolerance in internal/vm/libkrun's vmcontextSetNetns.
+	// Anything else is rejected rather than pinned: the VM could not enter
+	// it, so accepting it would report a sandbox as created in the
+	// requested network namespace while it actually runs in the shim's.
 	var sfs unix.Statfs_t
 	if err := unix.Fstatfs(int(f.Fd()), &sfs); err != nil {
 		f.Close()
 		return nil, fmt.Errorf("statfs network sandbox %q: %w", path, err)
 	}
 	if sfs.Type != nsfsMagic {
-		log.L.WithField("netns", path).Debug(
-			"network sandbox path is not an nsfs file; pinning it anyway (test or non-standard path)")
+		f.Close()
+		return nil, fmt.Errorf("network sandbox %q is not a namespace file: %w", path, errdefs.ErrInvalidArgument)
 	}
 
 	return &linuxNetworkSandbox{path: path, fd: f}, nil

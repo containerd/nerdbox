@@ -20,6 +20,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/containerd/errdefs"
 )
 
 // TestLinuxOpenNetworkSandbox_Empty verifies an empty path returns
@@ -35,9 +37,9 @@ func TestLinuxOpenNetworkSandbox_Empty(t *testing.T) {
 }
 
 // TestLinuxOpenNetworkSandbox_PlainFile verifies that a plain regular file
-// (not backed by nsfs) is still accepted rather than rejected -- this is
-// the technique shimtest's non-root suite uses to pin a fake network
-// sandbox without requiring CAP_SYS_ADMIN or kernel bind-mount support.
+// (not backed by nsfs) is rejected: the VM could not enter it, so pinning it
+// would report a sandbox in the requested network namespace that is really
+// running in the shim's.
 func TestLinuxOpenNetworkSandbox_PlainFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "network-sandbox")
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDONLY, 0o444)
@@ -47,8 +49,22 @@ func TestLinuxOpenNetworkSandbox_PlainFile(t *testing.T) {
 	f.Close()
 
 	ns, err := linuxOpenNetworkSandbox(path)
+	if err == nil {
+		ns.Close()
+		t.Fatal("expected an error opening a plain file as a network sandbox")
+	}
+	if !errdefs.IsInvalidArgument(err) {
+		t.Fatalf("error = %v, want an invalid argument error", err)
+	}
+}
+
+// TestLinuxOpenNetworkSandbox_Namespace verifies that a real namespace file
+// is accepted and pinned.
+func TestLinuxOpenNetworkSandbox_Namespace(t *testing.T) {
+	const path = "/proc/self/ns/net"
+	ns, err := linuxOpenNetworkSandbox(path)
 	if err != nil {
-		t.Fatalf("unexpected error opening a plain-file network sandbox: %v", err)
+		t.Fatalf("unexpected error opening %s: %v", path, err)
 	}
 	defer ns.Close()
 

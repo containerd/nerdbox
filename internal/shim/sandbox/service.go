@@ -134,6 +134,9 @@ type SandboxService struct {
 	state      sandboxState
 	exitCh     chan struct{}
 	exitOnce   sync.Once
+	// exitStatus is what WaitSandbox reports; set, under mu, before exitCh
+	// is closed.
+	exitStatus uint32
 
 	// options holds CreateSandboxRequest.Options verbatim: an opaque,
 	// caller-defined payload (in production CRI, a marshaled
@@ -323,6 +326,15 @@ func (s *SandboxService) StartSandbox(ctx context.Context, req *sandboxAPI.Start
 	s.pid = uint32(os.Getpid())
 	s.state = stateReady
 
+	// Nothing else observes the VM once Start has returned, so watch the
+	// TTRPC connection to vminitd: losing it outside of an orderly stop
+	// means the sandbox is no longer usable.
+	if client, err := s.sb.Client(); err != nil {
+		log.G(ctx).WithError(err).Warn("no VM connection to watch, an unexpected VM exit will not be detected")
+	} else if client != nil {
+		go s.watchConnection(client)
+	}
+
 	return &sandboxAPI.StartSandboxResponse{
 		Pid:       s.pid,
 		CreatedAt: timestamppb.New(s.createdAt),
@@ -389,8 +401,7 @@ func (s *SandboxService) stopLocked(ctx context.Context) error {
 		}
 	}
 
-	s.state = stateStopped
-	s.exitOnce.Do(func() { close(s.exitCh) })
+	s.setStoppedLocked()
 
 	// With the VM down, unmount whatever is still shared. This is a no-op
 	// when the attempt above (or an earlier call) already succeeded.
@@ -413,6 +424,52 @@ func (s *SandboxService) stopLocked(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// setStoppedLocked moves the sandbox to stateStopped and releases
+// WaitSandbox callers. s.mu must be held.
+func (s *SandboxService) setStoppedLocked() {
+	s.state = stateStopped
+	s.exitOnce.Do(func() { close(s.exitCh) })
+}
+
+// connectionLostExitStatus is the exit status WaitSandbox reports when the
+// sandbox went away because the connection to the VM was lost rather than
+// through StopSandbox.
+const connectionLostExitStatus = 255
+
+// watchConnection stops the sandbox if the TTRPC connection to vminitd
+// closes while the sandbox is ready. Without it nothing would notice:
+// WaitSandbox would block forever and SandboxStatus would keep reporting the
+// sandbox ready.
+//
+// An orderly stop also closes the connection. It does so while holding s.mu
+// and has left stateReady by the time it releases it, so this then finds
+// nothing to do.
+func (s *SandboxService) watchConnection(client *ttrpc.Client) {
+	if err := client.UserOnCloseWait(context.Background()); err != nil {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.state != stateReady {
+		return
+	}
+
+	ctx := log.WithLogger(context.Background(), log.L.WithField("sandboxID", s.sandboxID))
+	log.G(ctx).Error("connection to VM lost, stopping sandbox")
+
+	s.exitStatus = connectionLostExitStatus
+	if err := s.stopLocked(ctx); err != nil {
+		log.G(ctx).WithError(err).Error("failed to stop sandbox after losing the VM connection")
+		// Even if the VM could not be stopped it can no longer be
+		// reached, so the sandbox is stopped as far as any caller is
+		// concerned. A later StopSandbox/ShutdownSandbox still retries
+		// the host-side cleanup, but not the VM stop.
+		s.setStoppedLocked()
+	}
+}
+
 // WaitSandbox blocks until the sandbox has exited.
 func (s *SandboxService) WaitSandbox(ctx context.Context, req *sandboxAPI.WaitSandboxRequest) (*sandboxAPI.WaitSandboxResponse, error) {
 	log.G(ctx).WithField("sandboxID", req.SandboxID).Debug("WaitSandbox")
@@ -423,8 +480,11 @@ func (s *SandboxService) WaitSandbox(ctx context.Context, req *sandboxAPI.WaitSa
 		return nil, errgrpc.ToGRPC(ctx.Err())
 	}
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	return &sandboxAPI.WaitSandboxResponse{
-		ExitStatus: 0,
+		ExitStatus: s.exitStatus,
 		ExitedAt:   timestamppb.Now(),
 	}, nil
 }

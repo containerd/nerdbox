@@ -22,6 +22,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	sandboxAPI "github.com/containerd/containerd/api/runtime/sandbox/v1"
 	"github.com/containerd/ttrpc"
@@ -35,6 +36,9 @@ type fakeSandbox struct {
 	stopErr  error
 	// stops, when non-nil, counts Stop calls.
 	stops *int
+	// client, when non-nil, is returned by Client and closed by Stop, as
+	// a real VM sandbox does.
+	client *ttrpc.Client
 }
 
 func (f fakeSandbox) Start(context.Context, ...Opt) error { return f.startErr }
@@ -42,9 +46,12 @@ func (f fakeSandbox) Stop(context.Context) error {
 	if f.stops != nil {
 		*f.stops++
 	}
+	if f.client != nil {
+		f.client.Close()
+	}
 	return f.stopErr
 }
-func (fakeSandbox) Client() (*ttrpc.Client, error)                        { return nil, nil }
+func (f fakeSandbox) Client() (*ttrpc.Client, error)                      { return f.client, nil }
 func (fakeSandbox) StartStream(context.Context, string) (net.Conn, error) { return nil, nil }
 func (fakeSandbox) ReservedDisks() int                                    { return 0 }
 
@@ -164,5 +171,112 @@ func TestShutdownSandboxReleasesResourcesWhenNeverStarted(t *testing.T) {
 	}
 	if ns.closed != 1 {
 		t.Fatalf("network sandbox closed %d times after second shutdown, want 1", ns.closed)
+	}
+}
+
+// TestSandboxExitsWhenVMConnectionLost verifies that losing the TTRPC
+// connection to the VM shuts the sandbox down: WaitSandbox returns with a
+// non-zero exit status and the sandbox stops reporting ready.
+func TestSandboxExitsWhenVMConnectionLost(t *testing.T) {
+	ctx := context.Background()
+	vmEnd, shimEnd := net.Pipe()
+	client := ttrpc.NewClient(shimEnd)
+	t.Cleanup(func() { client.Close() })
+
+	stops := 0
+	s := newTestSandboxService(t, fakeSandbox{client: client, stops: &stops})
+	if _, err := s.StartSandbox(ctx, &sandboxAPI.StartSandboxRequest{SandboxID: s.sandboxID}); err != nil {
+		t.Fatalf("StartSandbox: %v", err)
+	}
+
+	// The guest end of the connection goes away.
+	if err := vmEnd.Close(); err != nil {
+		t.Fatalf("closing VM end: %v", err)
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	resp, err := s.WaitSandbox(waitCtx, &sandboxAPI.WaitSandboxRequest{SandboxID: s.sandboxID})
+	if err != nil {
+		t.Fatalf("WaitSandbox: %v (sandbox did not exit after losing the VM connection)", err)
+	}
+	if resp.ExitStatus != connectionLostExitStatus {
+		t.Fatalf("ExitStatus = %d, want %d", resp.ExitStatus, connectionLostExitStatus)
+	}
+
+	status, err := s.SandboxStatus(ctx, &sandboxAPI.SandboxStatusRequest{SandboxID: s.sandboxID})
+	if err != nil {
+		t.Fatalf("SandboxStatus: %v", err)
+	}
+	if status.State != sandboxStatusNotReady {
+		t.Fatalf("State = %q, want %q", status.State, sandboxStatusNotReady)
+	}
+	// SandboxStatus takes s.mu, so the watcher has finished by now.
+	if stops != 1 {
+		t.Fatalf("Sandbox.Stop called %d times, want 1", stops)
+	}
+}
+
+// TestStopSandboxIsNotTreatedAsConnectionLoss verifies that the connection
+// closing as part of an orderly StopSandbox is not mistaken for a lost VM.
+func TestStopSandboxIsNotTreatedAsConnectionLoss(t *testing.T) {
+	ctx := context.Background()
+	vmEnd, shimEnd := net.Pipe()
+	t.Cleanup(func() { vmEnd.Close() })
+	client := ttrpc.NewClient(shimEnd)
+
+	stops := 0
+	s := newTestSandboxService(t, fakeSandbox{client: client, stops: &stops})
+	if _, err := s.StartSandbox(ctx, &sandboxAPI.StartSandboxRequest{SandboxID: s.sandboxID}); err != nil {
+		t.Fatalf("StartSandbox: %v", err)
+	}
+	if _, err := s.StopSandbox(ctx, &sandboxAPI.StopSandboxRequest{SandboxID: s.sandboxID}); err != nil {
+		t.Fatalf("StopSandbox: %v", err)
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := client.UserOnCloseWait(waitCtx); err != nil {
+		t.Fatalf("client did not close: %v", err)
+	}
+	resp, err := s.WaitSandbox(waitCtx, &sandboxAPI.WaitSandboxRequest{SandboxID: s.sandboxID})
+	if err != nil {
+		t.Fatalf("WaitSandbox: %v", err)
+	}
+	if resp.ExitStatus != 0 {
+		t.Fatalf("ExitStatus = %d, want 0 for an orderly stop", resp.ExitStatus)
+	}
+	if stops != 1 {
+		t.Fatalf("Sandbox.Stop called %d times, want 1", stops)
+	}
+}
+
+// TestSandboxStoppedWhenVMConnectionLostAndStopFails verifies that a failed
+// VM stop does not leave a sandbox whose connection is gone reported ready.
+func TestSandboxStoppedWhenVMConnectionLostAndStopFails(t *testing.T) {
+	ctx := context.Background()
+	vmEnd, shimEnd := net.Pipe()
+	client := ttrpc.NewClient(shimEnd)
+	t.Cleanup(func() { client.Close() })
+
+	s := newTestSandboxService(t, fakeSandbox{client: client, stopErr: errors.New("vm stop failed")})
+	if _, err := s.StartSandbox(ctx, &sandboxAPI.StartSandboxRequest{SandboxID: s.sandboxID}); err != nil {
+		t.Fatalf("StartSandbox: %v", err)
+	}
+	if err := vmEnd.Close(); err != nil {
+		t.Fatalf("closing VM end: %v", err)
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if _, err := s.WaitSandbox(waitCtx, &sandboxAPI.WaitSandboxRequest{SandboxID: s.sandboxID}); err != nil {
+		t.Fatalf("WaitSandbox: %v", err)
+	}
+	status, err := s.SandboxStatus(ctx, &sandboxAPI.SandboxStatusRequest{SandboxID: s.sandboxID})
+	if err != nil {
+		t.Fatalf("SandboxStatus: %v", err)
+	}
+	if status.State != sandboxStatusNotReady {
+		t.Fatalf("State = %q, want %q", status.State, sandboxStatusNotReady)
 	}
 }

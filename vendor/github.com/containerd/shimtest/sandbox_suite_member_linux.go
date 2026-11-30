@@ -43,8 +43,10 @@ import (
 // The test creates a real host-side network sandbox (bind-mounted netns),
 // passes its path to CreateSandbox, asserts the path is reachable while the
 // sandbox is ready, then stops the sandbox and verifies the state transition.
+//
+// Skipped when not running as root: see createRealNetworkSandbox.
 func (s *SandboxSuite) testNetworkSandboxHeldOpen(t *testing.T) {
-	nsPath := createNetworkSandbox(t)
+	nsPath := createRealNetworkSandbox(t).path
 
 	sandboxID := containerID(t)
 	env := startSandboxShimWithNetworkSandbox(t, s.cfg, sandboxID, nsPath)
@@ -84,8 +86,10 @@ func (s *SandboxSuite) testNetworkSandboxHeldOpen(t *testing.T) {
 // expose it in Info so callers can confirm which network resource is pinned
 // without side-channel lookups.  The test treats absence of the key as an
 // informational result rather than a hard failure.
+//
+// Skipped when not running as root: see createRealNetworkSandbox.
 func (s *SandboxSuite) testNetworkSandboxPathInStatus(t *testing.T) {
-	nsPath := createNetworkSandbox(t)
+	nsPath := createRealNetworkSandbox(t).path
 
 	sandboxID := containerID(t)
 	env := startSandboxShimWithNetworkSandbox(t, s.cfg, sandboxID, nsPath)

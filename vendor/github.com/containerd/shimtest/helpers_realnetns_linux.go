@@ -35,10 +35,14 @@ import (
 // realNetworkSandbox is a genuine Linux network namespace created via the
 // system "ip netns" tool — a standard unshare(CLONE_NEWNET) + bind-mount
 // technique for creating an isolated, enterable network namespace.
-// Unlike the fake-file sandbox used by createNetworkSandbox, a
-// realNetworkSandbox can be entered with setns(2) and can carry real network
-// interfaces, so it can be used to observe where a shim's network traffic
-// actually originates.
+// It can be entered with setns(2) and can carry real network interfaces, so
+// it can be used to observe where a shim's network traffic actually
+// originates.
+//
+// Every test that passes a netns_path to CreateSandbox uses one of these,
+// never a stand-in such as a plain file: a shim is entitled to reject a
+// netns_path that is not a network namespace rather than report a sandbox
+// that silently runs outside the requested namespace.
 //
 // Creating one requires CAP_SYS_ADMIN (root) in the initial user namespace;
 // callers should be prepared for createRealNetworkSandbox to skip the test.

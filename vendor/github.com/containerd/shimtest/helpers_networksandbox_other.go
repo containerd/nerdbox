@@ -18,16 +18,5 @@
 
 package shimtest
 
-import "testing"
-
-// createNetworkSandbox is not available on non-Linux platforms.
-// Tests that call it are expected to guard with runtime.GOOS == "linux"
-// or be in a linux-only file; this stub satisfies the compiler on other
-// platforms.
-func createNetworkSandbox(tb testing.TB) string {
-	tb.Skip("createNetworkSandbox is Linux-only")
-	return ""
-}
-
 // networkSandboxIsOpen always returns false on non-Linux platforms.
 func networkSandboxIsOpen(_ string) bool { return false }

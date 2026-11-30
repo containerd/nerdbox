@@ -45,11 +45,13 @@ func main() {
 	// own separate, direct "start"/"delete" invocations of this same
 	// binary. Must happen before any container-related mount, so as early
 	// in startup as possible.
-	if os.Getenv(manager.MountNSIsolatedEnv) == "1" {
-		if err := manager.IsolateMountPropagation(); err != nil {
-			log.G(context.Background()).WithError(err).Warn(
-				"failed to isolate shim mount namespace propagation; container rootfs mounts may leak into the host")
-		}
+	if err := isolateMounts(os.Getenv(manager.MountNSIsolatedEnv), manager.IsolateMountPropagation); err != nil {
+		// Fail closed: carrying on would leave this namespace in the
+		// host's shared peer group, so every rootfs and volume mount made
+		// from here on would propagate back into the host.
+		log.G(context.Background()).WithError(err).Error(
+			"failed to isolate shim mount namespace propagation")
+		os.Exit(1)
 	}
 
 	shim.RunShim(context.Background(), manager.New("io.containerd.nerdbox.v1"),
@@ -57,4 +59,14 @@ func main() {
 			c.NoSetupLogger = true
 		},
 	)
+}
+
+// isolateMounts runs isolate when isolated (the value of
+// manager.MountNSIsolatedEnv) says this process was started in its own
+// mount namespace, and returns its error. It does nothing otherwise.
+func isolateMounts(isolated string, isolate func() error) error {
+	if isolated != "1" {
+		return nil
+	}
+	return isolate()
 }

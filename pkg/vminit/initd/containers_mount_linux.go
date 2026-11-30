@@ -18,6 +18,7 @@ package initd
 
 import (
 	"context"
+	"fmt"
 	"os"
 
 	"github.com/containerd/containerd/v2/core/mount"
@@ -33,24 +34,28 @@ import (
 // created, even though the erofs base rootfs is read-only.
 //
 // On the legacy single-container path the "containers" virtiofs tag is not
-// registered by the host, so the mount will fail.  We log that at debug
-// level and continue — the legacy path does not use this mount.
+// registered by the host, so the mount will fail and init continues — the
+// legacy path does not use this mount. The guest cannot tell that case from
+// a sandbox whose share failed to mount, so the failure is always logged
+// at warning level: in a sandbox it is the reason member containers will
+// later fail to find their rootfs.
 func mountContainersFS() {
-	target := "/run/containers"
+	if err := mountContainersFSAt("/run/containers"); err != nil {
+		log.G(context.Background()).WithError(err).Warn("containers virtiofs share not mounted; sandbox member containers will have no rootfs (expected on the single-container path)")
+	}
+}
 
-	// /run is a tmpfs so MkdirAll always succeeds here.
+// mountContainersFSAt creates target and mounts the "containers" virtiofs
+// share on it.
+func mountContainersFSAt(target string) error {
+	// /run is a tmpfs so MkdirAll always succeeds for the real target.
 	if err := os.MkdirAll(target, 0o755); err != nil {
-		log.G(context.Background()).WithError(err).Debug("failed to create /run/containers mountpoint")
-		return
+		return fmt.Errorf("create mountpoint: %w", err)
 	}
 
-	err := mount.All([]mount.Mount{{
+	return mount.All([]mount.Mount{{
 		Type:   "virtiofs",
 		Source: "containers",
 		Target: target,
 	}}, "/")
-	if err != nil {
-		// Expected on the legacy single-container path.
-		log.G(context.Background()).WithError(err).Debug("containers virtiofs share not available (expected on single-container path)")
-	}
 }

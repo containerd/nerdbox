@@ -347,6 +347,14 @@ func (s *service) Create(ctx context.Context, r *taskAPI.CreateTaskRequest) (_ *
 func (s *service) createSandboxedContainer(ctx context.Context, r *taskAPI.CreateTaskRequest) (_ *taskAPI.CreateTaskResponse, err error) {
 	presetup := time.Now()
 
+	// Only guest-safe runc options are forwarded, exactly as on the legacy
+	// path: the caller's options carry host-side IDs and paths. Checked
+	// first so that invalid options are rejected before anything is set up.
+	guestOpts, err := guestRuncOptions(ctx, r.Options)
+	if err != nil {
+		return nil, errgrpc.ToGRPC(fmt.Errorf("invalid task options: %w", err))
+	}
+
 	fs := s.svc.FS()
 	if fs == nil {
 		return nil, errgrpc.ToGRPC(fmt.Errorf("sandbox shared filesystem not initialised: %w", errdefs.ErrFailedPrecondition))
@@ -559,7 +567,7 @@ func (s *service) createSandboxedContainer(ctx context.Context, r *taskAPI.Creat
 		Stdin:    cio.Stdin,
 		Stdout:   cio.Stdout,
 		Stderr:   cio.Stderr,
-		Options:  r.Options,
+		Options:  guestOpts,
 	})
 	if err != nil {
 		log.G(ctx).WithError(err).Error("failed to create sandboxed task")

@@ -153,6 +153,24 @@ func TestShareDevShmMounter_FromBundle(t *testing.T) {
 		}, b.Spec.Mounts[1])
 	})
 
+	t.Run("IPC sharing with a read-only /dev/shm: bind stays read-only", func(t *testing.T) {
+		b := &bundle.Bundle{Spec: specs.Spec{
+			Linux: &specs.Linux{Namespaces: []specs.LinuxNamespace{
+				{Type: specs.IPCNamespace, Path: "/proc/12345/ns/ipc"},
+			}},
+			Mounts: []specs.Mount{
+				{Destination: "/dev/shm", Type: "tmpfs", Source: "shm", Options: []string{"nosuid", "ro", "mode=1777", "size=65536k"}},
+			},
+		}}
+
+		d := &shareDevShmMounter{containerID: "ctr-1"}
+		d.getDevShmFn = func(context.Context, int64) (string, error) {
+			return "/run/devshm/some-sandbox", nil
+		}
+		require.NoError(t, d.FromBundle(ctx, b))
+		assert.Equal(t, []string{"rbind", "ro"}, b.Spec.Mounts[0].Options)
+	})
+
 	t.Run("already a bind mount: left alone (idempotent / caller-overridden)", func(t *testing.T) {
 		var calls int
 		b := &bundle.Bundle{Spec: specs.Spec{

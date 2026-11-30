@@ -19,6 +19,7 @@ package task
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -84,13 +85,19 @@ func (d *shareDevShmMounter) FromBundle(ctx context.Context, b *bundle.Bundle) e
 			return fmt.Errorf("share /dev/shm: %w", err)
 		}
 
-		// mode=/size=/nosuid/etc. are tmpfs-specific and meaningless (or
-		// invalid) on a bind mount; rbind is the only option this needs.
+		// mode=/size= are tmpfs-specific and invalid on a bind mount, and
+		// the shared tmpfs already carries its own nosuid/nodev/noexec.
+		// A read-only request is the one access flag that must survive:
+		// it restricts this container's view, not the shared tmpfs.
+		opts := []string{"rbind"}
+		if slices.Contains(m.Options, "ro") {
+			opts = append(opts, "ro")
+		}
 		b.Spec.Mounts[i] = specs.Mount{
 			Destination: m.Destination,
 			Type:        "bind",
 			Source:      guestPath,
-			Options:     []string{"rbind"},
+			Options:     opts,
 		}
 	}
 

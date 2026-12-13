@@ -104,6 +104,23 @@ func TestShimStress(t *testing.T) {
 	}).Run(t)
 }
 
+// hasLibkrun reports whether dir contains any libkrun shared library
+// (libkrun.so, libkrun-nerdbox-<arch>.so, libkrun.dylib, ...).
+func hasLibkrun(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, "libkrun") &&
+			(strings.HasSuffix(name, ".so") || strings.HasSuffix(name, ".dylib")) {
+			return true
+		}
+	}
+	return false
+}
+
 // shimPath returns a PATH value that prepends candidate _output directories
 // to the current PATH. The local module _output/ is always first. Sibling
 // worktree _output/ directories are included for kernel/rootfs/vminitd
@@ -123,8 +140,13 @@ func shimPath() string {
 				continue
 			}
 			dir := filepath.Join(parent, e.Name(), "_output")
-			// Skip sibling _output dirs that carry their own libkrun.so.
-			if _, err := os.Stat(filepath.Join(dir, "libkrun.so")); err == nil {
+			// Skip sibling _output dirs that carry their own libkrun
+			// (libkrun.so, libkrun-nerdbox-<arch>.so, ...). The shim
+			// searches every directory for the nerdbox variant before
+			// falling back to libkrun.so, so a sibling's variant build
+			// would otherwise win over a plain libkrun.so in the local
+			// _output.
+			if hasLibkrun(dir) {
 				continue
 			}
 			siblingOutputs = append(siblingOutputs, dir)

@@ -32,7 +32,7 @@ The runtime handler is configured with `sandboxer = "shim"` in
 - Linux host with `/dev/kvm` accessible.
 - The nerdbox artifacts built into `_output/` at the repo root:
   `containerd-shim-nerdbox-v1`, `nerdbox-kernel-x86_64`,
-  `nerdbox-rootfs.erofs`, `libkrun.so`. Build with:
+  `nerdbox-rootfs.erofs`, `libkrun-nerdbox-x86_64.so`. Build with:
   ```
   task build:shim
   DESTDIR=_output docker buildx bake kernel rootfs libkrun

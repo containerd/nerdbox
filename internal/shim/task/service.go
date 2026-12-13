@@ -525,7 +525,7 @@ func (s *service) createSandboxedContainer(ctx context.Context, r *taskAPI.Creat
 		Terminal: r.Terminal,
 	}
 
-	cio, ioShutdown, initIODone, initStdinEOF, err := s.forwardIO(ctx, s.sb, r.ID, rio)
+	cio, ioShutdown, initIODone, initStdinEOF, err := s.forwardIO(ctx, s.sb, r.ID, r.ID, rio)
 	if err != nil {
 		fs.Unshare(ctx, r.ID) //nolint:errcheck
 		return nil, errgrpc.ToGRPC(err)
@@ -748,7 +748,7 @@ func (s *service) createLegacyContainer(ctx context.Context, r *taskAPI.CreateTa
 		Terminal: r.Terminal,
 	}
 
-	cio, ioShutdown, initIODone, initStdinEOF, err := s.forwardIO(ctx, s.sb, r.ID, rio)
+	cio, ioShutdown, initIODone, initStdinEOF, err := s.forwardIO(ctx, s.sb, r.ID, r.ID, rio)
 	if err != nil {
 		return nil, errgrpc.ToGRPC(err)
 	}
@@ -951,7 +951,7 @@ func (s *service) Exec(ctx context.Context, r *taskAPI.ExecProcessRequest) (*pty
 		Terminal: r.Terminal,
 	}
 
-	cio, ioShutdown, ioDone, stdinEOF, err := s.forwardIO(ctx, s.sb, r.ID+"-"+r.ExecID, rio)
+	cio, ioShutdown, ioDone, stdinEOF, err := s.forwardIO(ctx, s.sb, r.ID, r.ID+"-"+r.ExecID, rio)
 	if err != nil {
 		return nil, errgrpc.ToGRPC(err)
 	}

@@ -47,7 +47,9 @@ func generateStreamID(prefix string) string {
 	return fmt.Sprintf("%s-%d-%s", prefix, time.Now().UnixNano(), base64.RawURLEncoding.EncodeToString(b[:]))
 }
 
-func (s *service) forwardIO(ctx context.Context, ss streamCreator, idPrefix string, sio stdio.Stdio) (stdio.Stdio, func(ctx context.Context) error, <-chan struct{}, func() error, error) {
+// forwardIO connects the stdio of a process in the VM to the destinations
+// given by sio. id is the container ID, idPrefix identifies the process.
+func (s *service) forwardIO(ctx context.Context, ss streamCreator, id, idPrefix string, sio stdio.Stdio) (stdio.Stdio, func(ctx context.Context) error, <-chan struct{}, func() error, error) {
 	pio := sio
 	if pio.IsNull() {
 		return pio, nil, nil, nil, nil
@@ -59,7 +61,10 @@ func (s *service) forwardIO(ctx context.Context, ss streamCreator, idPrefix stri
 	if u.Scheme == "" {
 		u.Scheme = defaultScheme
 	}
-	var streams [3]io.ReadWriteCloser
+	var (
+		streams [3]io.ReadWriteCloser
+		logger  *binaryLogger
+	)
 	switch u.Scheme {
 	case "stream":
 		// Pass through
@@ -88,8 +93,23 @@ func (s *service) forwardIO(ctx context.Context, ss streamCreator, idPrefix stri
 		if err != nil {
 			return stdio.Stdio{}, nil, nil, nil, err
 		}
+	case "binary":
+		logger, err = startBinaryLogger(ctx, u, id)
+		if err != nil {
+			return stdio.Stdio{}, nil, nil, nil, err
+		}
+		// The logger reads stdout and stderr from separate pipes, so they
+		// need separate streams even though both carry the same URI.
+		pio.Stdout, pio.Stderr = "binary-stdout", "binary-stderr"
+		if pio.Terminal {
+			pio.Stderr = ""
+		}
+		pio, streams, err = createStreams(ctx, ss, idPrefix, pio)
+		if err != nil {
+			logger.wait(ctx)
+			return stdio.Stdio{}, nil, nil, nil, err
+		}
 	default:
-		// TODO: Support "binary"
 		return stdio.Stdio{}, nil, nil, nil, fmt.Errorf("unsupported STDIO scheme %s: %w", u.Scheme, errdefs.ErrNotImplemented)
 	}
 	if err != nil {
@@ -103,10 +123,21 @@ func (s *service) forwardIO(ctx context.Context, ss streamCreator, idPrefix stri
 					c.Close()
 				}
 			}
+			if logger != nil {
+				logger.wait(ctx)
+			}
 		}
 	}()
 	ioDone := make(chan struct{})
-	stdinEOF, stdinDone, err := copyStreams(ctx, streams, sio.Stdin, sio.Stdout, sio.Stderr, ioDone)
+	var (
+		stdinEOF  func() error
+		stdinDone <-chan struct{}
+	)
+	if logger != nil {
+		stdinEOF, stdinDone, err = copyToLogger(ctx, streams, sio.Stdin, logger, ioDone)
+	} else {
+		stdinEOF, stdinDone, err = copyStreams(ctx, streams, sio.Stdin, sio.Stdout, sio.Stderr, ioDone)
+	}
 	if err != nil {
 		return stdio.Stdio{}, nil, nil, nil, err
 	}
@@ -162,8 +193,62 @@ func (s *service) forwardIO(ctx context.Context, ss streamCreator, idPrefix stri
 				c.Close()
 			}
 		}
+		if logger != nil {
+			// Let the logger drain and exit before the task is reported deleted.
+			if lerr := logger.wait(ctx); lerr != nil {
+				log.G(ctx).WithError(lerr).Warn("logging binary exited with error")
+			}
+		}
 		return err
 	}, ioDone, stdinEOF, nil
+}
+
+// copyToLogger copies the stdout and stderr streams of a process into the pipes
+// of a logging binary; done is closed once both are drained. stdin, if any, is
+// still a FIFO provided by the client.
+func copyToLogger(ctx context.Context, streams [3]io.ReadWriteCloser, stdin string, l *binaryLogger, done chan struct{}) (func() error, <-chan struct{}, error) {
+	stdinEOF, stdinDone, err := copyStreams(ctx, streams, stdin, "", "", make(chan struct{}))
+	if err != nil {
+		return nil, nil, err
+	}
+	var wg sync.WaitGroup
+	for _, c := range []struct {
+		name string
+		src  io.Reader
+		dst  io.WriteCloser
+	}{
+		{"stdout", streams[1], l.stdout},
+		{"stderr", streams[2], l.stderr},
+	} {
+		if c.src == nil {
+			// Nothing will be written, let the logger see EOF right away.
+			c.dst.Close()
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// Close the pipe as soon as its stream is drained so that a
+			// logger reading one pipe to EOF before the other is not
+			// left waiting while the other pipe fills up.
+			defer c.dst.Close()
+			p := bufPool.Get().(*[]byte)
+			defer bufPool.Put(p)
+			if _, err := io.CopyBuffer(c.dst, c.src, *p); err != nil {
+				log.G(ctx).WithError(err).Warnf("error copying %s to logging binary", c.name)
+				// The logger may have exited or closed its pipe. Keep
+				// draining the stream so that the process in the VM does
+				// not block on its output and can still exit.
+				c.dst.Close()
+				io.CopyBuffer(io.Discard, c.src, *p) //nolint:errcheck
+			}
+		}()
+	}
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	return stdinEOF, stdinDone, nil
 }
 
 func createStreams(ctx context.Context, ss streamCreator, idPrefix string, io stdio.Stdio) (_ stdio.Stdio, conns [3]io.ReadWriteCloser, err error) {

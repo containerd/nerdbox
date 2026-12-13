@@ -258,7 +258,6 @@ func (vmc *vmcontext) cStringArray(a []string) unsafe.Pointer {
 }
 
 type libkrun struct {
-	SetLogLevel      func(level uint32) int32                                                                       `C:"krun_set_log_level"`
 	InitLog          func(fd uintptr, level uint32, style uint32, options uint32) int32                             `C:"krun_init_log"`
 	CreateCtx        func() int32                                                                                   `C:"krun_create_ctx"`
 	FreeCtx          func(ctxID uint32) int32                                                                       `C:"krun_free_ctx"`
@@ -272,57 +271,17 @@ type libkrun struct {
 	// requests a DAX window size in bytes for the share; 0 means "use the
 	// libkrun default" (which is what every call site here passes). Plumb a
 	// caller-provided value through MountConfig if/when a use case appears.
-	AddVirtiofs3       func(ctxID uint32, tag, path string, shmSize uint64, readonly bool) int32          `C:"krun_add_virtiofs3"`
-	GetShutdownEventfd func(ctxID uint32) int32                                                           `C:"krun_get_shutdown_eventfd"`
-	SetGpuOptions      func(ctxID, flag uint32) int32                                                     `C:"krun_set_gpu_options"`
-	SetGvproxyPath     func(ctxID uint32, path string) int32                                              `C:"krun_set_gvproxy_path"`
-	SetNetMac          func(ctxID uint32, mac []uint8) int32                                              `C:"krun_set_net_mac"`
-	AddDisk            func(ctxID uint32, blockId, path string, readonly bool) int32                      `C:"krun_add_disk"`
-	AddDisk2           func(ctxID uint32, blockId, path string, diskFmt uint32, readonly bool) int32      `C:"krun_add_disk2"`
-	AddNetUnixstream   func(ctxID uint32, path string, fd int, mac []uint8, features, flags uint32) int32 `C:"krun_add_net_unixstream"`
-	AddNetUnixgram     func(ctxID uint32, path string, fd int, mac []uint8, features, flags uint32) int32 `C:"krun_add_net_unixgram"`
+	AddVirtiofs3     func(ctxID uint32, tag, path string, shmSize uint64, readonly bool) int32          `C:"krun_add_virtiofs3"`
+	AddDisk          func(ctxID uint32, blockId, path string, readonly bool) int32                      `C:"krun_add_disk"`
+	AddDisk2         func(ctxID uint32, blockId, path string, diskFmt uint32, readonly bool) int32      `C:"krun_add_disk2"`
+	AddNetUnixstream func(ctxID uint32, path string, fd int, mac []uint8, features, flags uint32) int32 `C:"krun_add_net_unixstream"`
+	AddNetUnixgram   func(ctxID uint32, path string, fd int, mac []uint8, features, flags uint32) int32 `C:"krun_add_net_unixgram"`
 
-	/*
-		All functions (As of July 2025)
-		krun_setuid
-		krun_set_log_level
-		krun_create_ctx
-		krun_init_log
-		krun_set_gpu_options
-		krun_set_root
-		krun_check_nested_virt
-		krun_set_mapped_volumes
-		krun_set_exec
-		krun_add_vsock_port
-		krun_set_vm_config
-		krun_add_virtiofs2
-		krun_add_virtiofs3
-		krun_set_console_output
-		krun_set_env
-		krun_set_gvproxy_path
-		krun_add_disk2
-		krun_setgid
-		krun_set_rlimits
-		krun_set_snd_device
-		krun_split_irqchip
-		krun_set_data_disk
-		krun_set_kernel
-		bz_internal_error
-		krun_start_enter
-		krun_set_port_map
-		krun_set_workdir
-		krun_add_virtiofs
-		krun_free_ctx
-		krun_set_net_mac
-		krun_add_disk
-		krun_get_shutdown_eventfd
-		krun_set_smbios_oem_strings
-		krun_set_passt_fd
-		krun_set_gpu_options2
-		krun_set_nested_virt
-		krun_add_vsock_port2
-		krun_set_root_disk
-	*/
+	// Bindings that nerdbox does not currently call.
+	// SetLogLevel func(level uint32) int32 `C:"krun_set_log_level"`
+	// SetGpuOptions func(ctxID, flag uint32) int32 `C:"krun_set_gpu_options"`
+	// SetGvproxyPath func(ctxID uint32, path string) int32 `C:"krun_set_gvproxy_path"`
+	// SetNetMac func(ctxID uint32, mac []uint8) int32 `C:"krun_set_net_mac"`
 }
 
 func openLibkrun(path string) (_ *libkrun, _ uintptr, retErr error) {

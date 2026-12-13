@@ -242,6 +242,51 @@ func TestBindMountsProvider(t *testing.T) {
 			},
 		},
 		{
+			// The OCI spec identifies bind mounts by their options; the
+			// type is then ignored and is often "none" (e.g. nerdctl).
+			name: "bind mount with type none",
+			mounts: []specs.Mount{
+				{Type: "none", Source: testdirData, Destination: "/container/data", Options: []string{"rbind", "rprivate"}},
+			},
+			wantMounts: []bindMount{
+				{
+					tag:      "bind-8c5eaa445dd84f17",
+					hostSrc:  testdirData,
+					vmTarget: "/run/mnt/bind-8c5eaa445dd84f17",
+				},
+			},
+			wantSpecSources: []string{"/run/mnt/bind-8c5eaa445dd84f17"},
+			wantVmMounts: []mount.Mount{
+				{Type: "virtiofs", Source: "bind-8c5eaa445dd84f17", Target: "/run/mnt/bind-8c5eaa445dd84f17"},
+			},
+			wantFS: []sandbox.Filesystem{
+				{Tag: "bind-8c5eaa445dd84f17", MountPath: testdirData, Readonly: false},
+			},
+		},
+		{
+			// A filesystem type alongside a bind option is still a bind
+			// mount; the type must be normalized so the block mounter
+			// does not treat the rewritten source as a disk image.
+			name: "bind mount with type ext4",
+			mounts: []specs.Mount{
+				{Type: "ext4", Source: testdirData, Destination: "/container/data", Options: []string{"bind"}},
+			},
+			wantMounts: []bindMount{
+				{
+					tag:      "bind-8c5eaa445dd84f17",
+					hostSrc:  testdirData,
+					vmTarget: "/run/mnt/bind-8c5eaa445dd84f17",
+				},
+			},
+			wantSpecSources: []string{"/run/mnt/bind-8c5eaa445dd84f17"},
+			wantVmMounts: []mount.Mount{
+				{Type: "virtiofs", Source: "bind-8c5eaa445dd84f17", Target: "/run/mnt/bind-8c5eaa445dd84f17"},
+			},
+			wantFS: []sandbox.Filesystem{
+				{Tag: "bind-8c5eaa445dd84f17", MountPath: testdirData, Readonly: false},
+			},
+		},
+		{
 			name: "single file bind mount read-only",
 			mounts: []specs.Mount{
 				{Type: "bind", Source: testfile, Destination: "/container/testfile", Options: []string{"bind", "ro"}},
@@ -402,6 +447,14 @@ func TestBindMountsProvider(t *testing.T) {
 			// Verify that the spec sources were transformed
 			for i, wantSource := range tc.wantSpecSources {
 				assert.Equal(t, wantSource, b.Spec.Mounts[i].Source)
+			}
+
+			// Transformed bind mounts are normalized to type "bind" so
+			// later type-based transformers leave them alone.
+			for _, m := range b.Spec.Mounts {
+				if isBindMount(m) {
+					assert.Equal(t, "bind", m.Type)
+				}
 			}
 
 			// Verify the VM mounts passed via MountAll RPC

@@ -29,6 +29,7 @@ import (
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
+	"github.com/opencontainers/runtime-spec/specs-go"
 
 	"github.com/containerd/nerdbox/internal/erofs"
 	"github.com/containerd/nerdbox/internal/shim/sandbox"
@@ -347,9 +348,24 @@ type bindMount struct {
 	readOnly bool
 }
 
+// isBindMount reports whether m is a bind mount. Per the OCI runtime spec, a
+// mount is a bind mount when its options include "bind" or "rbind", in which
+// case its type is ignored (commonly "none", as emitted by nerdctl and others).
+func isBindMount(m specs.Mount) bool {
+	if m.Type == "bind" {
+		return true
+	}
+	for _, o := range m.Options {
+		if o == "bind" || o == "rbind" {
+			return true
+		}
+	}
+	return false
+}
+
 func (bm *bindMounter) FromBundle(ctx context.Context, b *bundle.Bundle) error {
 	for i, m := range b.Spec.Mounts {
-		if m.Type != "bind" {
+		if !isBindMount(m) {
 			continue
 		}
 
@@ -401,6 +417,10 @@ func (bm *bindMounter) FromBundle(ctx context.Context, b *bundle.Bundle) error {
 
 		bm.mounts = append(bm.mounts, transformed)
 		b.Spec.Mounts[i].Source = specSrc
+		// Normalize the ignored type so that later type-based transformers
+		// (e.g. blockMounter on "ext4") do not reinterpret the rewritten
+		// guest path as a host source.
+		b.Spec.Mounts[i].Type = "bind"
 	}
 
 	return nil

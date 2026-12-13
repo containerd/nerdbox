@@ -67,6 +67,13 @@ type Service struct {
 
 	// notify delivers ConnectRequest messages to the Accept stream so the
 	// host shim can set up the vsock relay for each new connection.
+	//
+	// This channel, like the rest of Service, is process-wide (one per
+	// VM) and carries requests for every container's forwards. Whichever
+	// Accept stream is reading receives them, so the host must run a
+	// single Accept stream per VM and dispatch by forward ID itself (see
+	// socketForwardHub in internal/shim/task/socketforward.go). Concurrent
+	// Accept streams would race for requests and misdeliver them.
 	notify chan *socketforward.ConnectRequest
 }
 
@@ -247,6 +254,20 @@ func (s *Service) bind(ctx context.Context, sock *socketforward.Socket) error {
 			return fmt.Errorf("removing stale socket file %s: %w", socketPath, err)
 		}
 		l, err = net.Listen("unix", socketPath)
+		if err == nil {
+			// Allow all processes (including those in user namespaces) to
+			// connect to this forwarded socket.  Containers in user
+			// namespaces run as a mapped UID that is "other" from the VM
+			// init namespace's perspective, so they need write permission
+			// on the socket file to call connect(2). Execute bits are not
+			// meaningful for a UNIX socket, so 0o666 (rw for all) is
+			// sufficient; no need for 0o777. Private (0600) sockets keep
+			// the owner and mode set by listenPrivate.
+			if err2 := os.Chmod(socketPath, 0o666); err2 != nil {
+				l.Close()
+				return fmt.Errorf("chmod socket %s: %w", socketPath, err2)
+			}
+		}
 	}
 	if err != nil {
 		return err

@@ -187,3 +187,22 @@ func TestInitDeleteRuntime(t *testing.T) {
 		t.Fatal("injected OCI runtime deletion failure")
 	}
 }
+
+func TestRemovableBundle(t *testing.T) {
+	for bundle, want := range map[string]bool{
+		"/run/bundles/c1":       true,
+		"/run/bundles":          true,
+		"":                      false,
+		"/":                     false,
+		"/run":                  false,
+		"run/bundles/c1":        false,
+		"/run/bundles/c1/":      false,
+		"/run/bundles/../../c1": false,
+		"/run/bundles/./c1":     false,
+		"/run//bundles/c1":      false,
+	} {
+		if got := removableBundle(bundle); got != want {
+			t.Errorf("removableBundle(%q) = %v, want %v", bundle, got, want)
+		}
+	}
+}

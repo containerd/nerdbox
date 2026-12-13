@@ -20,7 +20,10 @@ import (
 	"context"
 	"testing"
 
+	taskAPI "github.com/containerd/containerd/api/runtime/task/v3"
 	runcOptions "github.com/containerd/containerd/api/types/runc/options"
+	"github.com/containerd/errdefs"
+	"github.com/containerd/errdefs/pkg/errgrpc"
 	"github.com/containerd/typeurl/v2"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -174,6 +177,28 @@ func TestGuestRuncOptions_UnknownTypeReturnsError(t *testing.T) {
 	_, err := guestRuncOptions(ctx, a)
 	if err == nil {
 		t.Fatal("expected error for unknown options type, got nil")
+	}
+}
+
+// TestCreateSandboxedContainer_RejectsNonRuncOptions verifies that the
+// sandboxed create path applies the same options allow-list as the legacy
+// path, and does so before touching the sandbox: the zero-value service
+// here has no sandbox at all, so getting InvalidArgument back (rather than
+// a panic) shows the options were checked first.
+func TestCreateSandboxedContainer_RejectsNonRuncOptions(t *testing.T) {
+	s := &service{}
+	_, err := s.createSandboxedContainer(context.Background(), &taskAPI.CreateTaskRequest{
+		ID: "ctr-1",
+		Options: &anypb.Any{
+			TypeUrl: "type.googleapis.com/some.other.Options",
+			Value:   []byte{0x0a, 0x03, 0x66, 0x6f, 0x6f},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected error for non-runc options, got nil")
+	}
+	if !errdefs.IsInvalidArgument(errgrpc.ToNative(err)) {
+		t.Fatalf("expected InvalidArgument, got %v", err)
 	}
 }
 

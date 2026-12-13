@@ -310,7 +310,42 @@ func (p *Init) delete(ctx context.Context) error {
 			err = errors.Join(err, fmt.Errorf("failed rootfs components umount: %w", err2))
 		}
 	}
+	// Remove the bundle directory from the guest's /run/bundles/ tree.
+	// Once crun has deleted its container state and the rootfs and its
+	// component mounts have been unmounted, the bundle directory is no
+	// longer needed.  Keeping it would cause /run (a size-limited tmpfs) to
+	// fill up over many container lifecycles.
+	//
+	// Skip the removal if any unmount failed: RemoveAll would otherwise
+	// descend into the still-mounted filesystems and delete their contents.
+	if p.Bundle != "" {
+		if err != nil {
+			log.G(ctx).WithError(err).WithField("bundle", p.Bundle).Warn("not removing guest bundle dir, mounts may remain beneath it")
+		} else if !removableBundle(p.Bundle) {
+			log.G(ctx).WithField("bundle", p.Bundle).Warn("not removing guest bundle dir, unexpected path")
+		} else if err2 := os.RemoveAll(p.Bundle); err2 != nil {
+			log.G(ctx).WithError(err2).WithField("bundle", p.Bundle).Warn("failed to remove guest bundle dir")
+		}
+	}
 	return err
+}
+
+// removableBundle reports whether bundle looks like a per-container bundle
+// directory that is safe to remove recursively. The path comes from the
+// task Create request, so refuse anything that could take out more than one
+// container's directory if it were ever wrong: a relative or non-canonical
+// path (including one with ".." components), the filesystem root, or a
+// top-level directory such as /run.
+//
+// This is a last line of defence that needs no configuration. The guest
+// task service, which knows the bundle root, already rejects a Create whose
+// bundle is not a directory directly under it.
+func removableBundle(bundle string) bool {
+	if !filepath.IsAbs(bundle) || filepath.Clean(bundle) != bundle {
+		return false
+	}
+	parent := filepath.Dir(bundle)
+	return parent != bundle && filepath.Dir(parent) != parent
 }
 
 // unmountRootfsComponents also checks the resulting mount table because

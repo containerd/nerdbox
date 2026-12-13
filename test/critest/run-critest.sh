@@ -44,7 +44,7 @@
 # that value applies (skipping is not additionally layered in that case).
 #
 # Env vars (all optional, defaults shown):
-#   NERDBOX_OUTPUT_DIR   repo _output/ dir (shim, kernel, rootfs, libkrun.so)   [<repo>/_output]
+#   NERDBOX_OUTPUT_DIR   repo _output/ dir (shim, kernel, rootfs, libkrun)   [<repo>/_output]
 #   CONTAINERD_BIN       path to a containerd binary (built from source)       [containerd on PATH]
 #   CTR_BIN              path to ctr                                          [ctr on PATH]
 #   CRICTL_BIN           path to crictl                                       [crictl on PATH]
@@ -93,7 +93,7 @@ check_prereqs() {
 	require_bin crictl "${CRICTL_BIN}"
 	require_bin jq jq
 	[[ -c /dev/kvm ]] || die "/dev/kvm not found; the nerdbox shim needs KVM"
-	for f in containerd-shim-nerdbox-v1 nerdbox-kernel-x86_64 nerdbox-rootfs.erofs libkrun.so; do
+	for f in containerd-shim-nerdbox-v1 nerdbox-kernel-x86_64 nerdbox-rootfs.erofs libkrun-nerdbox-x86_64.so; do
 		[[ -e "${NERDBOX_OUTPUT_DIR}/${f}" ]] || die "missing ${f} in NERDBOX_OUTPUT_DIR=${NERDBOX_OUTPUT_DIR} (build it first, see README.md)"
 	done
 	for p in bridge loopback host-local portmap; do

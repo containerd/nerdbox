@@ -132,6 +132,23 @@ func FuzzTransferMissing(f *testing.F) {
 	shimtest.NewTransferSuite(shimConfig()).Fuzz(f)
 }
 
+// hasLibkrun reports whether dir contains any libkrun shared library
+// (libkrun.so, libkrun-nerdbox-<arch>.so, libkrun.dylib, ...).
+func hasLibkrun(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, "libkrun") &&
+			(strings.HasSuffix(name, ".so") || strings.HasSuffix(name, ".dylib")) {
+			return true
+		}
+	}
+	return false
+}
+
 // shimPath returns a PATH value that prepends candidate _output directories
 // to the current PATH. The local module _output/ is highest priority, followed
 // by sibling worktree _output/ directories that do NOT contain a libkrun.so —
@@ -151,9 +168,13 @@ func shimPath() string {
 				continue
 			}
 			dir := filepath.Join(parent, e.Name(), "_output")
-			// Skip sibling _output dirs that have their own libkrun.so;
-			// using a stale libkrun can cause symbol-not-found crashes.
-			if _, err := os.Stat(filepath.Join(dir, "libkrun.so")); err == nil {
+			// Skip sibling _output dirs that have their own libkrun
+			// (libkrun.so, libkrun-nerdbox-<arch>.so, ...); using a stale
+			// libkrun can cause symbol-not-found crashes. The shim searches
+			// every directory for the nerdbox variant before falling back
+			// to libkrun.so, so a sibling's variant build would otherwise
+			// win over a plain libkrun.so in the local _output.
+			if hasLibkrun(dir) {
 				continue
 			}
 			siblingOutputs = append(siblingOutputs, dir)

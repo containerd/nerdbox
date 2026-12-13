@@ -16,7 +16,11 @@
 
 package libkrun
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 // TestResolveNetNS_FirstCallRecords verifies that the first call records
 // whatever namespace (including empty, i.e. host-network) was requested.
@@ -86,5 +90,128 @@ func TestResolveNetNS_EmptyFirstThenNonEmptyErrors(t *testing.T) {
 	}
 	if err := v.resolveNetNS("/run/netns/foo"); err == nil {
 		t.Fatalf("expected error when requesting a netns after host-network was recorded")
+	}
+}
+
+// TestFindLibrary verifies the variant → directory → name search order used
+// to locate the libkrun shared library.
+func TestFindLibrary(t *testing.T) {
+	variants := [][]string{
+		{"libkrun-nerdbox-x86_64.so", "libkrun-nerdbox.so"},
+		{"libkrun-x86_64.so", "libkrun.so"},
+	}
+
+	for _, tc := range []struct {
+		name string
+		// files lists the libraries present, as "<dir>/<name>" where <dir>
+		// is one of the search directories "a", "b" (searched in that order).
+		files []string
+		// want is the expected result in the same form, "" for not found.
+		want string
+	}{
+		{
+			name: "NothingFound",
+		},
+		{
+			name:  "UnrelatedFilesIgnored",
+			files: []string{"a/libkrun-efi.so", "b/libkrun.so.1"},
+		},
+		{
+			name:  "GenericName",
+			files: []string{"b/libkrun.so"},
+			want:  "b/libkrun.so",
+		},
+		{
+			name:  "ArchNamePreferredWithinDirectory",
+			files: []string{"a/libkrun-nerdbox.so", "a/libkrun-nerdbox-x86_64.so"},
+			want:  "a/libkrun-nerdbox-x86_64.so",
+		},
+		{
+			name:  "EarlierDirectoryBeatsArchNameInLaterDirectory",
+			files: []string{"a/libkrun-nerdbox.so", "b/libkrun-nerdbox-x86_64.so"},
+			want:  "a/libkrun-nerdbox.so",
+		},
+		{
+			name:  "EarlierDirectoryBeatsArchNameForStockVariant",
+			files: []string{"a/libkrun.so", "b/libkrun-x86_64.so"},
+			want:  "a/libkrun.so",
+		},
+		{
+			name:  "NerdboxVariantBeatsStockInEarlierDirectory",
+			files: []string{"a/libkrun-x86_64.so", "a/libkrun.so", "b/libkrun-nerdbox.so"},
+			want:  "b/libkrun-nerdbox.so",
+		},
+		{
+			name:  "NerdboxVariantBeatsStockInSameDirectory",
+			files: []string{"a/libkrun.so", "a/libkrun-nerdbox.so"},
+			want:  "a/libkrun-nerdbox.so",
+		},
+		{
+			name:  "FallsBackToStockVariant",
+			files: []string{"b/libkrun.so", "b/libkrun-x86_64.so"},
+			want:  "b/libkrun-x86_64.so",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			dirs := []string{filepath.Join(root, "a"), filepath.Join(root, "b")}
+			for _, dir := range dirs {
+				if err := os.Mkdir(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, f := range tc.files {
+				if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(f)), nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var want string
+			if tc.want != "" {
+				want = filepath.Join(root, filepath.FromSlash(tc.want))
+			}
+			if got := findLibrary(dirs, variants); got != want {
+				t.Fatalf("findLibrary() = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// TestFindLibrary_MissingDirectorySkipped verifies that search directories
+// which do not exist are skipped rather than ending the search.
+func TestFindLibrary_MissingDirectorySkipped(t *testing.T) {
+	root := t.TempDir()
+	want := filepath.Join(root, "libkrun.so")
+	if err := os.WriteFile(want, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dirs := []string{filepath.Join(root, "missing"), root}
+	if got := findLibrary(dirs, [][]string{{"libkrun.so"}}); got != want {
+		t.Fatalf("findLibrary() = %q, want %q", got, want)
+	}
+}
+
+// TestFindLibrary_EmptyDirectoryIsCurrent verifies that an empty search path
+// element is treated as the current directory, following shell semantics.
+func TestFindLibrary_EmptyDirectoryIsCurrent(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile("libkrun.so", nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := findLibrary([]string{""}, [][]string{{"libkrun.so"}}); got != "libkrun.so" {
+		t.Fatalf("findLibrary() = %q, want %q", got, "libkrun.so")
+	}
+}
+
+// TestFindLibrary_NoInputs verifies that empty directory and variant lists
+// report nothing found.
+func TestFindLibrary_NoInputs(t *testing.T) {
+	if got := findLibrary(nil, [][]string{{"libkrun.so"}}); got != "" {
+		t.Fatalf("findLibrary() with no directories = %q, want empty", got)
+	}
+	if got := findLibrary([]string{t.TempDir()}, nil); got != "" {
+		t.Fatalf("findLibrary() with no variants = %q, want empty", got)
 	}
 }

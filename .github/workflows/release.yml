@@ -65,7 +65,7 @@ jobs:
           file _output/nerdbox-kernel-${{ matrix.arch }}
           file _output/nerdbox-rootfs.erofs
           file _output/containerd-shim-nerdbox-v1
-          file _output/libkrun.so
+          file _output/libkrun-nerdbox-${{ matrix.arch }}.so
 
       - name: Create release archive
         run: |
@@ -75,7 +75,7 @@ jobs:
           cp _output/containerd-shim-nerdbox-v1 "${ARCHIVE_DIR}/"
           cp _output/nerdbox-rootfs.erofs "${ARCHIVE_DIR}/"
           cp _output/nerdbox-kernel-${{ matrix.arch }} "${ARCHIVE_DIR}/"
-          cp _output/libkrun.so "${ARCHIVE_DIR}/libkrun-nerdbox.so"
+          cp _output/libkrun-nerdbox-${{ matrix.arch }}.so "${ARCHIVE_DIR}/libkrun-nerdbox.so"
 
           tar -czf "${ARCHIVE_DIR}.tar.gz" "${ARCHIVE_DIR}/"
 
